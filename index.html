@@ -596,86 +596,100 @@
     const videoTracks = [...displayStream.getVideoTracks()];
     const systemAudioTracks = [...displayStream.getAudioTracks()];
 
-    if (micToggle.checked) {
-      try {
-        micStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: false // we control gain ourselves below, so it isn't fighting the browser's auto-leveling
-          }
-        });
-      } catch (err) {
-        console.warn('Microphone permission denied, continuing without mic.');
+    try {
+      if (micToggle.checked) {
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: false // we control gain ourselves below, so it isn't fighting the browser's auto-leveling
+            }
+          });
+        } catch (err) {
+          console.warn('Microphone permission denied, continuing without mic.');
+        }
       }
+
+      const micTracks = micStream ? micStream.getAudioTracks() : [];
+      let finalAudioTrack = null;
+
+      // Mix system + mic audio explicitly instead of just bundling raw tracks —
+      // bundling two audio tracks in one MediaStream leaves the browser to decide
+      // how loud each is, and mic usually loses badly to system/tab audio.
+      if (systemAudioTracks.length || micTracks.length) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === 'suspended') {
+          await audioCtx.resume(); // some browsers keep the context suspended after the async permission prompt
+        }
+        const destination = audioCtx.createMediaStreamDestination();
+
+        if (systemAudioTracks.length) {
+          const sysSource = audioCtx.createMediaStreamSource(new MediaStream(systemAudioTracks));
+          const sysGain = audioCtx.createGain();
+          sysGain.gain.value = 1.0;
+          sysSource.connect(sysGain).connect(destination);
+        }
+
+        if (micTracks.length) {
+          const micSource = audioCtx.createMediaStreamSource(new MediaStream(micTracks));
+          micGainNode = audioCtx.createGain();
+          micGainNode.gain.value = parseFloat(micGainSlider.value);
+          micSource.connect(micGainNode).connect(destination);
+        }
+
+        finalAudioTrack = destination.stream.getAudioTracks()[0];
+      }
+
+      combinedStream = new MediaStream([
+        ...videoTracks,
+        ...(finalAudioTrack ? [finalAudioTrack] : [])
+      ]);
+
+      // live preview, muted to avoid feedback
+      preview.srcObject = combinedStream;
+      preview.classList.add('show');
+      preview.play().catch(() => {});
+
+      mimeType = pickMimeType();
+      const bitrate = parseInt(qualitySelect.value, 10);
+
+      mediaRecorder = new MediaRecorder(combinedStream, {
+        mimeType,
+        videoBitsPerSecond: bitrate
+      });
+
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      };
+
+      mediaRecorder.onstop = handleStopped;
+      mediaRecorder.onerror = (e) => {
+        alert('Recording error: ' + (e.error ? e.error.message : 'unknown error'));
+        cleanupStreams();
+        setUIState('idle');
+      };
+
+      // if user stops sharing via the browser's native "Stop sharing" UI
+      videoTracks[0].addEventListener('ended', () => {
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+          stopRecording();
+        }
+      });
+
+      mediaRecorder.start(1000); // collect data every second — keeps memory bounded
+      startTime = performance.now();
+      setUIState('recording');
+      startTimerLoop();
+
+      micToggle.disabled = true;
+      sysAudioToggle.disabled = true;
+      qualitySelect.disabled = true;
+    } catch (err) {
+      alert('Could not start recording: ' + err.message);
+      cleanupStreams();
+      setUIState('idle');
     }
-
-    const micTracks = micStream ? micStream.getAudioTracks() : [];
-    let finalAudioTrack = null;
-
-    // Mix system + mic audio explicitly instead of just bundling raw tracks —
-    // bundling two audio tracks in one MediaStream leaves the browser to decide
-    // how loud each is, and mic usually loses badly to system/tab audio.
-    if (systemAudioTracks.length || micTracks.length) {
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      const destination = audioCtx.createMediaStreamDestination();
-
-      if (systemAudioTracks.length) {
-        const sysSource = audioCtx.createMediaStreamSource(new MediaStream(systemAudioTracks));
-        const sysGain = audioCtx.createGain();
-        sysGain.gain.value = 1.0;
-        sysSource.connect(sysGain).connect(destination);
-      }
-
-      if (micTracks.length) {
-        const micSource = audioCtx.createMediaStreamSource(new MediaStream(micTracks));
-        micGainNode = audioCtx.createGain();
-        micGainNode.gain.value = parseFloat(micGainSlider.value);
-        micSource.connect(micGainNode).connect(destination);
-      }
-
-      finalAudioTrack = destination.stream.getAudioTracks()[0];
-    }
-
-    combinedStream = new MediaStream([
-      ...videoTracks,
-      ...(finalAudioTrack ? [finalAudioTrack] : [])
-    ]);
-
-    // live preview, muted to avoid feedback
-    preview.srcObject = combinedStream;
-    preview.classList.add('show');
-    preview.play().catch(() => {});
-
-    mimeType = pickMimeType();
-    const bitrate = parseInt(qualitySelect.value, 10);
-
-    mediaRecorder = new MediaRecorder(combinedStream, {
-      mimeType,
-      videoBitsPerSecond: bitrate
-    });
-
-    mediaRecorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) chunks.push(e.data);
-    };
-
-    mediaRecorder.onstop = handleStopped;
-
-    // if user stops sharing via the browser's native "Stop sharing" UI
-    tracks[0].addEventListener('ended', () => {
-      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-        stopRecording();
-      }
-    });
-
-    mediaRecorder.start(1000); // collect data every second — keeps memory bounded
-    startTime = performance.now();
-    setUIState('recording');
-    startTimerLoop();
-
-    micToggle.disabled = true;
-    sysAudioToggle.disabled = true;
-    qualitySelect.disabled = true;
   }
 
   function pauseRecording() {
